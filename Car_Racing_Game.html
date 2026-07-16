@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Turbo Asphalt: Spin Out Edition</title>
+    <style>
+        body { background-color: #1a1a1a; margin: 0; padding: 0; overflow: hidden; font-family: 'Segoe UI', sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; touch-action: none; }
+        #gameContainer {
+            position: relative;
+            width: min(100vw, 75vh, 600px);
+            aspect-ratio: 3 / 4;
+            height: auto;
+            max-width: 600px;
+            max-height: 800px;
+            box-shadow: 0 0 30px rgba(0,0,0,0.55);
+            background: #2c3e50;
+            overflow: hidden;
+        }
+        canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            image-rendering: auto;
+        }
+        .ui-hint { position: absolute; bottom: 10px; width: 100%; text-align: center; color: rgba(255,255,255,0.28); pointer-events: none; font-size: 11px; text-transform: uppercase; letter-spacing: 1px;}
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <canvas id="gameCanvas" width="600" height="800"></canvas>
+    <div class="ui-hint">Static Oil Slicks | 360 Spin Physics Active</div>
+</div>
+
+<script>
+    // Turbo Asphalt: Spin Out Edition
+    // Gameplay Polish Pass
+    // Version: 0.1 baseline
+    //
+    // Manual Test Checklist:
+    // [ ] Start screen loads
+    // [ ] Rookie mode starts
+    // [ ] Pro mode starts
+    // [ ] Legend mode starts
+    // [ ] Player can steer left/right
+    // [ ] Player can accelerate
+    // [ ] Nitro works
+    // [ ] Traffic spawns
+    // [ ] Oil slicks spawn
+    // [ ] Potholes spawn
+    // [ ] Collision works
+    // [ ] Game ends when timer reaches 0
+    // [ ] Restart works
+    // [ ] Mobile/touch controls work
+
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const uiHint = document.querySelector(".ui-hint");
+    const LOGICAL_W = 600;
+    const LOGICAL_H = 800;
+
+    function resizeCanvas() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+        canvas.width = LOGICAL_W * dpr;
+        canvas.height = LOGICAL_H * dpr;
+
+        canvas.style.width = "100%";
+        canvas.style.height = "100%";
+
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    const STATE = { START: 0, PLAYING: 1, GAMEOVER: 2 };
+    let currentState = STATE.START;
+
+    const DIFFICULTIES = {
+        easy: { label: "ROOKIE", time: 45, trafficGap: [1.4, 2.2], hazardGap: [3.5, 5.5], trafficSpeed: 8, laneChangeFreq: 0.005, nitroRegen: 0.5, nitroDrain: 0.7, fog: false },
+        medium: { label: "PRO", time: 45, trafficGap: [1.0, 1.7], hazardGap: [2.4, 4.0], trafficSpeed: 12, laneChangeFreq: 0.015, nitroRegen: 0.25, nitroDrain: 1.2, fog: false },
+        hard: { label: "LEGEND", time: 45, trafficGap: [0.7, 1.2], hazardGap: [1.7, 2.8], trafficSpeed: 16, laneChangeFreq: 0.03, nitroRegen: 0.1, nitroDrain: 2.0, fog: true }
+    };
+
+    const COLORS = {
+        grass: "#247044",
+        road: "#344b59",
+        lane: "rgba(238, 246, 246, 0.48)",
+        roadEdge: "rgba(255, 255, 255, 0.78)",
+        hud: "rgba(7, 14, 16, 0.54)",
+        hudText: "rgba(255, 255, 255, 0.94)",
+        player: "#e06458",
+        playerSpin: "#7eb4d6",
+        nitro: "#75bce5",
+        nitroHot: "#d88477",
+        oil: "rgba(70, 56, 98, 0.52)",
+        pothole: "#161616",
+        damage: "rgba(210, 100, 90, 0.65)",
+        mobileControl: "rgba(255, 255, 255, 0.08)",
+        mobileControlText: "rgba(255, 255, 255, 0.38)"
+    };
+
+    const TRAFFIC_COLORS = [
+        "#7d99a5",
+        "#9d8a6f",
+        "#8da579",
+        "#9d7f96",
+        "#788eb0"
+    ];
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const MAX_SHAKE = reducedMotion ? 0 : 5;
+    
+    let currentDifficulty = DIFFICULTIES.medium;
+    let currentDifficultyName = "PRO";
+    let score = 0, timeLeft = 0, lastTime = 0, roadOffset = 0;
+    let shakeAmount = 0, nitroFuel = 100, damageEffect = 0;
+    let trafficTimer = 0;
+    let hazardTimer = 0;
+    let nitroParticleTimer = 0;
+
+    const ROAD_X = 100, ROAD_WIDTH = 400, LANE_WIDTH = 100;
+    const LANE_CENTERS = [150, 250, 350, 450];
+
+    const player = { 
+        x: 275, y: 650, vx: 0, width: 50, height: 95, speed: 0, 
+        maxSpeed: 22, accel: 0.4, tilt: 0, 
+        isOverheated: false,
+        slideTimer: 0,
+        spinAngle: 0, // New: Track rotation during oil spin
+        invincible: 0
+    };
+
+    const keys = { ArrowLeft: false, ArrowRight: false, ArrowUp: false, ArrowDown: false, Space: false };
+    let touchLeft = false;
+    let touchRight = false;
+    let touchAccel = false;
+    let touchNitro = false;
+    const activePointers = new Map();
+    let opponents = [], particles = [], hazards = [];
+
+    // Setup & Inputs
+    window.addEventListener('keydown', e => {
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Space"].includes(e.code)) {
+            e.preventDefault();
+        }
+
+        if (e.code in keys || e.code === "Space") {
+            keys[e.code] = true;
+        }
+
+        if (currentState === STATE.START && e.code === "Enter") {
+            startGame("medium");
+        }
+
+        if (currentState === STATE.GAMEOVER && e.code === "KeyR") {
+            currentState = STATE.START;
+        }
+    }, { passive: false });
+
+    window.addEventListener('keyup', e => {
+        if (e.code in keys || e.code === "Space") {
+            keys[e.code] = false;
+        }
+    });
+    canvas.addEventListener('mousedown', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (600 / rect.width);
+        const y = (e.clientY - rect.top) * (800 / rect.height);
+        if (currentState === STATE.START && y > 400 && y < 450) {
+            if (x > 150 && x < 250) startGame('easy');
+            else if (x > 260 && x < 360) startGame('medium');
+            else if (x > 370 && x < 470) startGame('hard');
+        } else if (currentState === STATE.GAMEOVER && y > 500 && y < 560) currentState = STATE.START;
+    });
+
+    function getCanvasPoint(e) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+            x: (e.clientX - rect.left) * (LOGICAL_W / rect.width),
+            y: (e.clientY - rect.top) * (LOGICAL_H / rect.height)
+        };
+    }
+
+    function getZone(x, y) {
+        if (y < 260 && x > 390) return "nitro";
+        if (y > 560 && x < 230) return "left";
+        if (y > 560 && x > 370) return "right";
+        if (y > 560 && x >= 230 && x <= 370) return "accel";
+        return null;
+    }
+
+    function refreshTouchFlags() {
+        touchLeft = false;
+        touchRight = false;
+        touchAccel = false;
+        touchNitro = false;
+
+        for (const zone of activePointers.values()) {
+            if (zone === "left") touchLeft = true;
+            if (zone === "right") touchRight = true;
+            if (zone === "accel") touchAccel = true;
+            if (zone === "nitro") touchNitro = true;
+        }
+    }
+
+    canvas.addEventListener("pointerdown", e => {
+        if (e.pointerType === "mouse") return;
+        e.preventDefault();
+        canvas.setPointerCapture(e.pointerId);
+        const p = getCanvasPoint(e);
+        activePointers.set(e.pointerId, getZone(p.x, p.y));
+        refreshTouchFlags();
+    }, { passive: false });
+
+    canvas.addEventListener("pointermove", e => {
+        if (!activePointers.has(e.pointerId)) return;
+        e.preventDefault();
+        const p = getCanvasPoint(e);
+        activePointers.set(e.pointerId, getZone(p.x, p.y));
+        refreshTouchFlags();
+    }, { passive: false });
+
+    canvas.addEventListener("pointerup", e => {
+        activePointers.delete(e.pointerId);
+        refreshTouchFlags();
+    });
+
+    canvas.addEventListener("pointercancel", e => {
+        activePointers.delete(e.pointerId);
+        refreshTouchFlags();
+    });
+
+    function startGame(diff) {
+        currentDifficulty = DIFFICULTIES[diff];
+        currentDifficultyName = currentDifficulty.label;
+        timeLeft = currentDifficulty.time;
+        score = 0; opponents = []; particles = []; hazards = []; nitroFuel = 100;
+        trafficTimer = rand(0.6, 1.2);
+        hazardTimer = rand(1.5, 2.5);
+        nitroParticleTimer = 0;
+        player.speed = 0; player.vx = 0; player.x = 275; 
+        player.isOverheated = false; player.slideTimer = 0; player.spinAngle = 0; player.invincible = 0;
+        currentState = STATE.PLAYING;
+    }
+
+    function createParticle(x, y, color, size = 6) {
+        if (particles.length > 80) return;
+        particles.push({ x, y, color, vx: (Math.random()-0.5)*2, vy: 1.5, life: 0.8, s: size });
+    }
+
+    function clamp(value, min, max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    function addShake(amount) {
+        shakeAmount = Math.max(shakeAmount, Math.min(amount, MAX_SHAKE));
+    }
+
+    function rand(min, max) {
+        return min + Math.random() * (max - min);
+    }
+
+    function canSpawnHazard(x) {
+        return !hazards.some(h => {
+            const verticalTooClose = Math.abs(h.y - (-150)) < 180;
+            const horizontalTooClose = Math.abs(h.x - x) < 80;
+            return verticalTooClose && horizontalTooClose;
+        });
+    }
+
+    function getRandomLane() {
+        return Math.floor(Math.random() * 4);
+    }
+
+    function spawnHazard() {
+        if (hazards.length > 8) return;
+
+        const x = ROAD_X + 20 + Math.random() * (ROAD_WIDTH - 70);
+        if (!canSpawnHazard(x)) return;
+
+        const isOil = Math.random() > 0.4 && currentDifficulty !== DIFFICULTIES.easy;
+
+        hazards.push({
+            x,
+            y: -150,
+            type: isOil ? 'oil' : 'pothole'
+        });
+    }
+
+    function spawnTraffic() {
+        if (opponents.length > 10) return;
+
+        const lane = getRandomLane();
+
+        opponents.push({
+            x: LANE_CENTERS[lane] - 25,
+            y: -150,
+            targetX: LANE_CENTERS[lane] - 25,
+            speed: Math.random() * 5 + currentDifficulty.trafficSpeed,
+            color: TRAFFIC_COLORS[Math.floor(Math.random() * TRAFFIC_COLORS.length)],
+            type: Math.random() > 0.8 ? 'van' : 'sedan',
+            decisionTimer: Math.random() * 2
+        });
+    }
+
+    function update(dt) {
+        if (currentState !== STATE.PLAYING) return;
+        const f = dt * 60;
+
+        timeLeft -= dt;
+        if (timeLeft <= 0) currentState = STATE.GAMEOVER;
+        if (player.invincible > 0) {
+            player.invincible -= dt;
+        }
+
+        const usingNitro = (keys.Space || touchNitro) && !player.isOverheated && nitroFuel > 0;
+        let currentMax = player.maxSpeed;
+
+        if (usingNitro) {
+            player.speed += 0.9 * f;
+            currentMax = player.maxSpeed * 1.6;
+            nitroFuel -= currentDifficulty.nitroDrain * f;
+            addShake(1.5);
+            nitroParticleTimer -= dt;
+            if (nitroParticleTimer <= 0) {
+                createParticle(player.x + 25, player.y + 90, COLORS.nitro, 9);
+                nitroParticleTimer = 0.06;
+            }
+            if (nitroFuel <= 0) { nitroFuel = 0; player.isOverheated = true; }
+        } else {
+            nitroParticleTimer = 0;
+            if (player.isOverheated) {
+                nitroFuel += currentDifficulty.nitroRegen * 0.5 * f;
+                if (nitroFuel >= 30) player.isOverheated = false;
+            } else { nitroFuel = Math.min(100, nitroFuel + currentDifficulty.nitroRegen * f); }
+            if (keys.ArrowUp || touchAccel) player.speed += player.accel * f;
+        }
+
+        if (keys.ArrowDown) {
+            player.speed *= Math.pow(0.90, f);
+        }
+
+        // --- SPEED-SENSITIVE HANDLING & SPIN LOGIC ---
+        const handlingBase = 1.35;
+        const handlingPenalty = clamp(1.0 - (player.speed / (currentMax * 1.5)), 0.35, 1);
+        let steerForce = handlingBase * handlingPenalty;
+
+        if (player.slideTimer > 0) {
+            player.slideTimer -= dt;
+            player.spinAngle += 0.18 * f; // Rotate the car
+            const recoveryControl = player.slideTimer < 0.3 ? 0.35 : 0;
+
+            if (keys.ArrowLeft || touchLeft) player.vx -= steerForce * recoveryControl * f;
+            if (keys.ArrowRight || touchRight) player.vx += steerForce * recoveryControl * f;
+
+            if (player.slideTimer <= 0) {
+                player.spinAngle = 0; // Reset angle after spin
+            }
+        } else {
+            if (keys.ArrowLeft || touchLeft) player.vx -= steerForce * f;
+            if (keys.ArrowRight || touchRight) player.vx += steerForce * f;
+        }
+
+        player.x += player.vx * f;
+        player.vx *= Math.pow(0.85, f);
+        player.vx = clamp(player.vx, -8, 8);
+        player.tilt = player.vx * 0.035;
+
+        if (player.x < ROAD_X + 15) { player.x = ROAD_X + 15; player.vx *= -0.5; }
+        if (player.x > ROAD_X + ROAD_WIDTH - 65) { player.x = ROAD_X + ROAD_WIDTH - 65; player.vx *= -0.5; }
+
+        player.speed = Math.max(0, Math.min(player.speed, currentMax));
+        player.speed *= Math.pow(0.97, f);
+        roadOffset += player.speed * 15 * dt;
+        score += (player.speed / 5) * f;
+
+        trafficTimer -= dt;
+        hazardTimer -= dt;
+
+        if (hazardTimer <= 0) {
+            spawnHazard();
+            hazardTimer = rand(currentDifficulty.hazardGap[0], currentDifficulty.hazardGap[1]);
+        }
+
+        if (trafficTimer <= 0) {
+            spawnTraffic();
+            trafficTimer = rand(currentDifficulty.trafficGap[0], currentDifficulty.trafficGap[1]);
+        }
+
+        // --- HAZARD LOGIC (Static relative to road) ---
+        hazards.forEach((h, i) => {
+            // Static on road: Move exactly with the road offset logic
+            h.y += player.speed * 0.5 * f; 
+            
+            if (pCollides(player, h)) {
+                if (h.type === 'oil') {
+                    player.slideTimer = 0.75; // Trigger Spin
+                    addShake(2.5);
+                } else {
+                    player.speed *= 0.4; // Pothole hit
+                    addShake(3.5);
+                }
+                hazards.splice(i, 1);
+            }
+            if (h.y > LOGICAL_H + 100) hazards.splice(i, 1);
+        });
+
+        // Traffic update
+        opponents.forEach((opp, i) => {
+            opp.y += (opp.speed + player.speed) * 0.5 * f;
+            opp.decisionTimer -= dt;
+            if (opp.decisionTimer <= 0) {
+                const currentLane = LANE_CENTERS.indexOf(opp.targetX + 25);
+                const nextLane = Math.max(0, Math.min(3, currentLane + (Math.random() > 0.5 ? 1 : -1)));
+                opp.targetX = LANE_CENTERS[nextLane] - 25;
+                opp.decisionTimer = 2;
+            }
+            opp.x += (opp.targetX - opp.x) * (1 - Math.pow(0.95, f));
+
+            if (pCollides(player, opp) && player.invincible <= 0) {
+                score = Math.max(0, score - 400);
+                timeLeft = Math.max(0, timeLeft - 2);
+                addShake(5);
+                damageEffect = 10;
+                player.speed *= 0.35;
+                player.invincible = 1.0;
+                opponents.splice(i, 1);
+            }
+            if (opp.y > LOGICAL_H + 100) opponents.splice(i, 1);
+        });
+
+        particles.forEach((p, i) => { p.y += p.vy; p.x += p.vx; p.life -= 0.04; if (p.life <= 0) particles.splice(i, 1); });
+        if (shakeAmount > 0.1) shakeAmount *= 0.92;
+        if (damageEffect > 0) damageEffect--;
+    }
+
+    function pCollides(p, o) {
+        // Collisions use 40x80 hitbox
+        return p.x < o.x + 40 && p.x + 40 > o.x && p.y < o.y + 80 && p.y + 80 > o.y;
+    }
+
+    // Existing Car Design (NOT CHANGED)
+    function drawCar(x, y, color, tilt, isPlayer = false, type = 'sedan') {
+        ctx.save();
+        ctx.translate(x + 25, y + 45);
+        ctx.rotate(tilt);
+        ctx.fillStyle = "rgba(0,0,0,0.3)"; ctx.fillRect(-22, -38, 50, 95);
+        ctx.fillStyle = color;
+        if (isPlayer) {
+            ctx.beginPath();
+            ctx.moveTo(-22, 45); ctx.lineTo(-25, -20); ctx.lineTo(-15, -45); 
+            ctx.lineTo(15, -45); ctx.lineTo(25, -20); ctx.lineTo(22, 45);
+            ctx.closePath(); ctx.fill();
+            ctx.fillStyle = "rgba(255,255,255,0.3)"; ctx.fillRect(-8, -45, 4, 90); ctx.fillRect(4, -45, 4, 90);
+            ctx.fillStyle = "#111"; ctx.fillRect(-28, 35, 56, 10);
+        } else {
+            const length = type === 'van' ? 50 : 45;
+            ctx.fillRect(-22, -length, 44, length * 2);
+        }
+        ctx.fillStyle = "#1a1a1a"; ctx.fillRect(-18, isPlayer ? -15 : -10, 36, 25);
+        ctx.shadowBlur = (isPlayer && !player.isOverheated && keys.Space) ? 15 : 0;
+        ctx.shadowColor = COLORS.nitro;
+        ctx.fillStyle = "#fff"; ctx.fillRect(-22, -45, 10, 5); ctx.fillRect(12, -45, 10, 5);
+        ctx.shadowBlur = 0;
+        ctx.restore();
+    }
+
+    function drawHazard(h) {
+        ctx.save();
+        if (h.type === 'oil') {
+            ctx.fillStyle = COLORS.oil;
+            ctx.beginPath();
+            ctx.ellipse(h.x + 20, h.y + 20, 35, 15, 0, 0, Math.PI * 2);
+            ctx.fill();
+        } else {
+            ctx.fillStyle = COLORS.pothole;
+            ctx.beginPath();
+            ctx.arc(h.x + 20, h.y + 20, 18, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "#333"; ctx.lineWidth = 3; ctx.stroke();
+        }
+        ctx.restore();
+    }
+
+    function draw() {
+        ctx.save();
+        if (shakeAmount > 0.5) ctx.translate((Math.random()-0.5)*shakeAmount, (Math.random()-0.5)*shakeAmount);
+        
+        ctx.fillStyle = COLORS.grass; ctx.fillRect(0,0,600,800);
+        ctx.fillStyle = COLORS.road; ctx.fillRect(ROAD_X, 0, ROAD_WIDTH, 800);
+        
+        ctx.strokeStyle = COLORS.lane; ctx.lineWidth = 3; ctx.setLineDash([40, 40]);
+        ctx.lineDashOffset = -roadOffset * 10;
+        for(let i=1; i<4; i++) {
+            ctx.beginPath(); ctx.moveTo(ROAD_X + i*LANE_WIDTH, 0); ctx.lineTo(ROAD_X + i*LANE_WIDTH, 800); ctx.stroke();
+        }
+        ctx.setLineDash([]); ctx.strokeStyle = COLORS.roadEdge; ctx.strokeRect(ROAD_X + 5, -10, ROAD_WIDTH - 10, 820);
+
+        hazards.forEach(h => drawHazard(h));
+        particles.forEach(p => { ctx.globalAlpha = p.life; ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.s, p.s); });
+        ctx.globalAlpha = 1;
+
+        opponents.forEach(o => drawCar(o.x, o.y, o.color, 0, false, o.type));
+        
+        // --- DRAW PLAYER WITH SPIN ANGLE ---
+        let pColor = player.slideTimer > 0 ? COLORS.playerSpin : COLORS.player;
+        if (player.invincible > 0) {
+            pColor = "rgba(216, 90, 79, 0.65)";
+        }
+        drawCar(player.x, player.y, pColor, player.tilt + player.spinAngle, true);
+
+        // Weather Effect Fog
+        if (currentDifficulty.fog) {
+            const fogGrad = ctx.createLinearGradient(0, 0, 0, 360);
+            fogGrad.addColorStop(0, "rgba(200, 214, 229, 0.30)");
+            fogGrad.addColorStop(1, "rgba(200, 214, 229, 0)");
+            ctx.fillStyle = fogGrad;
+            ctx.fillRect(ROAD_X, 0, ROAD_WIDTH, 360);
+        }
+
+        ctx.restore();
+        if (damageEffect > 0) {
+            ctx.strokeStyle = `rgba(210, 100, 90, ${damageEffect / 35})`;
+            ctx.lineWidth = 10;
+            ctx.strokeRect(6, 6, 588, 788);
+        }
+        if (currentState === STATE.PLAYING) {
+            drawHUD();
+            drawMobileControls();
+        }
+        else if (currentState === STATE.START) drawStart();
+        else if (currentState === STATE.GAMEOVER) drawGameOver();
+        updateUIHint();
+    }
+
+    function isTouchDevice() {
+        return navigator.maxTouchPoints > 0 && window.matchMedia("(pointer: coarse)").matches;
+    }
+
+    function drawMobileControls() {
+        if (!isTouchDevice() || currentState !== STATE.PLAYING) return;
+
+        ctx.save();
+
+        ctx.fillStyle = COLORS.mobileControl;
+
+        ctx.beginPath();
+        ctx.arc(120, 700, 55, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.beginPath();
+        ctx.arc(480, 700, 55, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillRect(250, 655, 100, 90);
+        ctx.fillRect(430, 90, 110, 55);
+
+        ctx.fillStyle = COLORS.mobileControlText;
+        ctx.font = "bold 13px 'Segoe UI'";
+        ctx.textAlign = "center";
+        ctx.fillText("LEFT", 120, 705);
+        ctx.fillText("RIGHT", 480, 705);
+        ctx.fillText("GO", 300, 705);
+        ctx.fillText("NITRO", 485, 125);
+
+        ctx.restore();
+    }
+
+    function drawHUD() {
+        ctx.fillStyle = COLORS.hud;
+        ctx.fillRect(0, 0, 600, 64);
+
+        ctx.fillStyle = COLORS.hudText;
+        ctx.font = "bold 18px 'Segoe UI'";
+        ctx.textAlign = "left";
+        ctx.fillText(`SCORE ${Math.floor(score)}`, 24, 40);
+
+        ctx.textAlign = "center";
+        ctx.fillText(`${Math.ceil(timeLeft)}s`, 300, 40);
+        ctx.font = "bold 11px 'Segoe UI'";
+        ctx.fillText(currentDifficultyName, 300, 58);
+
+        ctx.textAlign = "right";
+        ctx.font = "bold 12px 'Segoe UI'";
+        ctx.fillText("NITRO", 438, 39);
+
+        ctx.fillStyle = "rgba(255,255,255,0.14)";
+        ctx.fillRect(455, 27, 115, 14);
+
+        ctx.fillStyle = player.isOverheated ? COLORS.nitroHot : COLORS.nitro;
+        ctx.fillRect(455, 27, Math.max(0, nitroFuel) * 1.15, 14);
+    }
+
+    function updateUIHint() {
+        if (!uiHint) return;
+        uiHint.style.display = currentState === STATE.START ? "block" : "none";
+    }
+
+    function drawStart() {
+        ctx.fillStyle = "rgba(0,0,0,0.95)"; ctx.fillRect(0,0,600,800);
+        ctx.fillStyle = "#f1c40f"; ctx.font = "bold 50px 'Segoe UI'"; ctx.textAlign = "center";
+        ctx.fillText("TURBO ASPHALT", 300, 180);
+        ctx.fillStyle = "white"; ctx.font = "16px 'Segoe UI'";
+        ctx.fillText("OIL SLICKS CAUSE UNCONTROLLED SPINS", 300, 230);
+        ctx.fillStyle = "rgba(255,255,255,0.65)";
+        ctx.font = "14px 'Segoe UI'";
+        ctx.fillText("PC: Arrow Keys to Drive | Space for Nitro | Enter for Pro", 300, 500);
+        ctx.fillText("Mobile: Bottom Zones to Steer/Go | Top Right for Nitro", 300, 524);
+        
+        [{x:150, c:"#27ae60", t:"ROOKIE"}, {x:260, c:"#f39c12", t:"PRO"}, {x:370, c:"#c0392b", t:"LEGEND"}].forEach(b => {
+            ctx.fillStyle = b.c; ctx.fillRect(b.x, 400, 100, 50);
+            ctx.fillStyle = "white"; ctx.font = "bold 14px 'Segoe UI'"; ctx.fillText(b.t, b.x+50, 431);
+        });
+    }
+
+    function drawGameOver() {
+        ctx.fillStyle = "rgba(0,0,0,0.95)"; ctx.fillRect(0,0,600,800);
+        ctx.fillStyle = "#e74c3c"; ctx.font = "bold 50px Arial"; ctx.textAlign = "center";
+        ctx.fillText("RACE FINISHED", 300, 300);
+        ctx.fillStyle = "white";
+        ctx.font = "bold 24px Arial";
+        ctx.fillText(`FINAL SCORE: ${Math.floor(score)}`, 300, 360);
+        ctx.fillStyle = "#3498db"; ctx.fillRect(200, 500, 200, 60);
+        ctx.fillStyle = "white"; ctx.font = "bold 20px Arial"; ctx.fillText("RESTART", 300, 538);
+        ctx.fillStyle = "rgba(255,255,255,0.65)";
+        ctx.font = "14px Arial";
+        ctx.fillText("Press R or tap Restart", 300, 585);
+    }
+
+    function loop(t) {
+        const dt = Math.min(0.1, (t - lastTime) / 1000); lastTime = t;
+        update(dt); draw(); requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>
